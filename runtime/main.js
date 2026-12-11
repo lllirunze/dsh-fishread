@@ -3,13 +3,14 @@
  *
  * The Host half owns storage, preferences and lifecycle; this process owns the
  * native window, OS-global shortcuts and the file picker. They speak
- * newline-delimited JSON over stdio; nothing is exposed to the page except the
- * narrow preload bridge.
+ * newline-delimited JSON over stdio (macOS) or a localhost socket (Windows);
+ * nothing is exposed to the page except the narrow preload bridge.
  *
  * @module dsh-fishread/runtime/main
  */
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeTheme, screen } from 'electron'
 import { readFile, stat } from 'node:fs/promises'
+import { connect } from 'node:net'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { NovelParseError, countChars, decodeNovel, isSupportedExtension, parseNovel } from './shared/parse.js'
@@ -48,6 +49,11 @@ let state = {
 /* ------------------------------------------------------------------ bridge */
 
 const pendingCalls = new Map()
+const socketTransport = process.platform === 'win32'
+const pendingOutput = []
+let hostSocket = null
+let socketConnected = false
+let hostDisconnected = false
 let nextCallId = 1
 
 /** @param {string} method @param {unknown} [params] */
@@ -67,10 +73,17 @@ function call(method, params) {
 
 /** @param {Record<string, unknown>} message */
 function write(message) {
+  if (hostDisconnected) return
+  const line = `${JSON.stringify(message)}\n`
+  if (socketTransport && !socketConnected) {
+    pendingOutput.push(line)
+    return
+  }
   try {
-    process.stdout.write(`${JSON.stringify(message)}\n`)
+    if (socketTransport) hostSocket.write(line)
+    else process.stdout.write(line)
   } catch {
-    /* The Host is gone; stdin end will quit the app. */
+    /* The Host is gone; the transport close will quit the app. */
   }
 }
 
@@ -656,17 +669,17 @@ const hostMethods = {
   },
 }
 
-/* -------------------------------------------------------------- stdin loop */
+/* ------------------------------------------------------------ host transport */
 
-let stdinBuffer = ''
-process.stdin.setEncoding('utf8')
-process.stdin.on('data', (chunk) => {
-  stdinBuffer += chunk
-  let newline = stdinBuffer.indexOf('\n')
+let hostInputBuffer = ''
+
+function readHostChunk(chunk) {
+  hostInputBuffer += chunk
+  let newline = hostInputBuffer.indexOf('\n')
   while (newline >= 0) {
-    const line = stdinBuffer.slice(0, newline)
-    stdinBuffer = stdinBuffer.slice(newline + 1)
-    newline = stdinBuffer.indexOf('\n')
+    const line = hostInputBuffer.slice(0, newline)
+    hostInputBuffer = hostInputBuffer.slice(newline + 1)
+    newline = hostInputBuffer.indexOf('\n')
     if (line.trim() === '') continue
     let message
     try {
@@ -676,15 +689,47 @@ process.stdin.on('data', (chunk) => {
     }
     void dispatch(message)
   }
-})
-process.stdin.on('end', () => {
+}
+
+function hostInputEnded(reason) {
+  if (hostDisconnected) return
+  hostDisconnected = true
+  console.error(`[fishread] host input ${reason}`)
   forceQuit = true
   app.quit()
-})
-process.stdin.on('close', () => {
-  forceQuit = true
-  app.quit()
-})
+}
+
+if (socketTransport) {
+  const portText = process.env.FISHREAD_BRIDGE_PORT
+  const token = process.env.FISHREAD_BRIDGE_TOKEN
+  const port = Number(portText)
+  if (!portText || !/^\d+$/.test(portText) || !Number.isInteger(port) || port < 1 || port > 65535 || !token) {
+    console.error('[fishread] Windows requires valid FISHREAD_BRIDGE_PORT and FISHREAD_BRIDGE_TOKEN')
+    app.exit(1)
+  } else {
+    hostSocket = connect({ host: '127.0.0.1', port })
+    hostSocket.setEncoding('utf8')
+    hostSocket.on('connect', () => {
+      // Authenticate first, then deliver output produced before the connection.
+      hostSocket.write(`${JSON.stringify({ token })}\n`)
+      socketConnected = true
+      for (const line of pendingOutput) hostSocket.write(line)
+      pendingOutput.length = 0
+    })
+    hostSocket.on('data', readHostChunk)
+    hostSocket.on('end', () => hostInputEnded('ended'))
+    hostSocket.on('close', () => hostInputEnded('closed'))
+    hostSocket.on('error', (error) => {
+      console.error(`[fishread] host socket error: ${describe(error)}`)
+      hostInputEnded('closed')
+    })
+  }
+} else {
+  process.stdin.setEncoding('utf8')
+  process.stdin.on('data', readHostChunk)
+  process.stdin.on('end', () => hostInputEnded('ended'))
+  process.stdin.on('close', () => hostInputEnded('closed'))
+}
 
 async function dispatch(message) {
   if (typeof message?.id === 'number' && typeof message?.method === 'string') {
@@ -730,8 +775,9 @@ app.on('window-all-closed', () => {
 })
 
 app.on('before-quit', () => {
+  if (!app.isReady()) console.error('[fishread] quitting before Electron became ready')
   forceQuit = true
-  globalShortcut.unregisterAll()
+  if (app.isReady()) globalShortcut.unregisterAll()
   flushProgress()
 })
 

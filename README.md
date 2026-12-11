@@ -73,7 +73,7 @@ Formatting rules:
 
 Import errors include the relevant line number and a suggested correction. A failed import never overwrites the current book or reading progress.
 
-To import a book, select **Import Novel** in the sidebar panel and choose a file after the reader opens. The empty reader also provides a **Choose Novel File** action, and **View Format Example** remains available from the reader at any time.
+To import a book, select **Import Novel** in the sidebar panel and choose a file in the native picker. The empty reader also provides a **Choose Novel File** action, and **View Format Example** remains available from the reader at any time.
 
 ## Keyboard Shortcuts
 

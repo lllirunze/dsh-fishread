@@ -5,14 +5,16 @@
  * preferences and the lifecycle of the independent reader window. The window
  * itself is Electron's own runtime (already shipped inside DeepSeek Harness),
  * staged once into the plugin's private data directory and spawned as a child
- * process; Host and window speak newline-delimited JSON over stdio.
+ * process; Host and window speak newline-delimited JSON over stdio (macOS)
+ * or an authenticated loopback socket (Windows).
  *
  * @module dsh-fishread
  */
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { access, chmod, copyFile, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { access, chmod, copyFile, cp, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -253,6 +255,7 @@ class Bridge {
     this.listeners = new Map()
     this.buffer = ''
     this.nextId = 1
+    this.readyData = undefined
     this.write = write
     stdout.setEncoding('utf8')
     stdout.on('data', (chunk) => this.consume(String(chunk)))
@@ -319,6 +322,7 @@ class Bridge {
 
   /** @param {string} event @param {unknown} [data] */
   emit(event, data) {
+    if (event === 'ready') this.readyData = data
     for (const listener of this.listeners.get(event) ?? []) listener(data)
   }
 
@@ -329,6 +333,7 @@ class Bridge {
   }
 
   waitFor(event, timeoutMs) {
+    if (event === 'ready' && this.readyData !== undefined) return Promise.resolve(this.readyData)
     return new Promise((resolve, reject) => {
       const list = this.listeners.get(event) ?? []
       const timer = setTimeout(() => {
@@ -508,6 +513,10 @@ export async function runtimeFingerprint(root = PLUGIN_ROOT) {
  * @param {string} to
  */
 async function copyEntry(from, to) {
+  if (PLATFORM === 'win32') {
+    await cp(from, to, { recursive: true, force: true })
+    return
+  }
   try {
     await execFileAsync('cp', ['-Rc', from, to], { timeout: 180_000 })
   } catch (error) {
@@ -537,7 +546,11 @@ async function removeTree(target) {
     throw error
   }
   try {
-    await execFileAsync('rm', ['-rf', '--', trash], { timeout: 120_000 })
+    if (PLATFORM === 'win32') {
+      await rm(trash, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    } else {
+      await execFileAsync('rm', ['-rf', '--', trash], { timeout: 120_000 })
+    }
   } catch (error) {
     console.warn('[fishread] could not remove leftover tree', trash, error)
   }
@@ -570,7 +583,7 @@ async function stageMac(sourceApp, target) {
 }
 
 /** @param {string} sourceDir @param {string} target */
-async function stageWindows(sourceDir, target) {
+export async function stageWindows(sourceDir, target) {
   await mkdir(target, { recursive: true })
   const items = await readdir(sourceDir, { withFileTypes: true })
   for (const item of items) {
@@ -595,7 +608,7 @@ async function sweepStagingLeftovers(ageMs = 10 * 60_000) {
   }
   const cutoff = Date.now() - ageMs
   for (const name of entries) {
-    if (!/^FishRead\.app\.(staging|trash)-/.test(name)) continue
+    if (!/^FishRead(?:\.app)?\.(staging|trash)-/.test(name)) continue
     const target = path.join(RUNTIME_DIR, name)
     const info = await stat(target).catch(() => null)
     if (info === null || info.mtimeMs > cutoff) continue
@@ -729,33 +742,124 @@ function buildInitPayload() {
 
 /* --------------------------------------------------------------- lifecycle */
 
-/** @param {{ spawn: Function, subprocess: any }} ctx */
-function spawnAttempt(ctx, args) {
-  const handle = ctx.subprocess.spawn({
-    argv: [WINDOW_EXECUTABLE, ...args],
-    cwd: RUNTIME_DIR,
-    graceMs: 2000,
-    env: childEnvironment(),
-    stdio: {
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: { maxBytes: 64 * 1024 },
-    },
+async function windowsBridgeListener() {
+  const token = randomBytes(32).toString('hex')
+  const server = createServer()
+  const accepted = new Promise((resolve, reject) => {
+    server.on('error', reject)
+    server.on('connection', (socket) => {
+      socket.setEncoding('utf8')
+      let buffer = ''
+      const onData = (chunk) => {
+        buffer += chunk
+        if (buffer.length > 4096) {
+          socket.destroy()
+          return
+        }
+        const end = buffer.indexOf('\n')
+        if (end < 0) return
+        let handshake
+        try {
+          handshake = JSON.parse(buffer.slice(0, end))
+        } catch {
+          socket.destroy()
+          return
+        }
+        if (handshake?.token !== token) {
+          socket.destroy()
+          return
+        }
+        socket.off('data', onData)
+        resolve({ socket, rest: buffer.slice(end + 1) })
+      }
+      socket.on('data', onData)
+    })
   })
-  const write = (message) => {
-    try {
-      handle.stdin?.write(`${JSON.stringify(message)}\n`)
-    } catch {
-      /* the child is gone; stdin close will surface it */
-    }
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolve)
+    })
+  } catch (error) {
+    server.close()
+    throw error
   }
-  const child = new Bridge(handle.stdout, write)
-  child.handle = handle
-  child.stderr = ''
+  return { server, accepted, token, port: server.address().port }
+}
+
+/** @param {{ subprocess: any }} ctx */
+async function spawnAttempt(ctx, args) {
+  // Windows Electron GUI executables receive an already-ended stdin stream.
+  // A loopback socket keeps the Host bridge alive without changing the macOS path.
+  const listener = PLATFORM === 'win32' ? await windowsBridgeListener() : null
+  let handle
+  try {
+    handle = ctx.subprocess.spawn({
+      argv: [WINDOW_EXECUTABLE, ...args],
+      cwd: RUNTIME_DIR,
+      graceMs: 2000,
+      env: {
+        ...childEnvironment(),
+        ...(listener === null ? {} : {
+          FISHREAD_BRIDGE_PORT: String(listener.port),
+          FISHREAD_BRIDGE_TOKEN: listener.token,
+        }),
+      },
+      stdio: {
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: { maxBytes: 64 * 1024 },
+      },
+    })
+  } catch (error) {
+    listener?.server.close()
+    throw error
+  }
+  let stderr = ''
   handle.stderr?.setEncoding('utf8')
   handle.stderr?.on('data', (chunk) => {
-    child.stderr = `${child.stderr}${chunk}`.slice(-32 * 1024)
+    stderr = `${stderr}${chunk}`.slice(-32 * 1024)
   })
+  let socket = null
+  let rest = ''
+  if (listener !== null) {
+    let timer
+    try {
+      const connected = await Promise.race([
+        listener.accepted,
+        handle.done.then((result) => {
+          throw new Error(`window exited before connecting (exit ${result.exitCode}): ${stderr.trim()}`)
+        }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('window did not connect to Host')), WINDOW_READY_TIMEOUT)
+        }),
+      ])
+      socket = connected.socket
+      rest = connected.rest
+    } catch (error) {
+      handle.terminate()
+      throw error
+    } finally {
+      clearTimeout(timer)
+      listener.server.close()
+    }
+  }
+  const write = (message) => {
+    try {
+      (socket ?? handle.stdin)?.write(`${JSON.stringify(message)}\n`)
+    } catch {
+      /* the child is gone; socket/stdio close will surface it */
+    }
+  }
+  const child = new Bridge(socket ?? handle.stdout, write)
+  child.handle = handle
+  child.stderr = stderr
+  if (socket !== null) {
+    if (rest !== '') child.consume(rest)
+    socket.on('close', () => child.rejectAll(new Error('reader disconnected from Host')))
+    handle.done.then(() => socket.destroy(), () => socket.destroy())
+  }
+  handle.stderr?.on('data', () => { child.stderr = stderr })
   return child
 }
 
@@ -766,7 +870,7 @@ async function startWindow(ctx) {
   if (noSandbox) args.push('--no-sandbox')
 
   const attempt = async (extraArgs) => {
-    const child = spawnAttempt(ctx, [...args, ...extraArgs])
+    const child = await spawnAttempt(ctx, [...args, ...extraArgs])
     const exitPromise = child.handle.done.then((result) => {
       const how = result.exitCode !== null ? `exit ${result.exitCode}` : `signal ${result.signal ?? 'unknown'}`
       const reason = child.stderr.trim().split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 400)

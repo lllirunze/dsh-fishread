@@ -77,6 +77,9 @@ window.__ModuleLoader__.load({
         'panel.progress': '第 {n} 章 · {p}%',
         'panel.toggleHint': '随时用 {key} 隐藏或恢复窗口。',
         'panel.settingsHint': '窗口、字体与快捷键在「插件 → 摸鱼阅读」里调整。',
+        'panel.loading': '正在读取阅读状态…',
+        'panel.retry': '重试',
+        'panel.preparing': '正在准备阅读窗口…首次启动可能需要稍等。',
         'shortcut.toggle': '隐藏 / 恢复窗口',
         'shortcut.prevPage': '上一页',
         'shortcut.nextPage': '下一页',
@@ -143,6 +146,9 @@ window.__ModuleLoader__.load({
         'panel.progress': 'chapter {n} · {p}%',
         'panel.toggleHint': 'Press {key} anytime to hide or restore the window.',
         'panel.settingsHint': 'Window, type and shortcuts live under Plugins → FishRead.',
+        'panel.loading': 'Loading reader status…',
+        'panel.retry': 'Retry',
+        'panel.preparing': 'Preparing the reader window… The first launch may take a moment.',
         'shortcut.toggle': 'Hide / restore window',
         'shortcut.prevPage': 'Previous page',
         'shortcut.nextPage': 'Next page',
@@ -331,14 +337,19 @@ window.__ModuleLoader__.load({
           const [state, setState] = React.useState(null)
           const [error, setError] = React.useState(null)
           const reload = React.useCallback(async () => {
-            const data = await api('state')
-            if (data?.ok === true) {
-              setState(data)
-              setError(null)
-            } else {
-              setError(data?.message ?? 'state unavailable')
+            try {
+              const data = await api('state')
+              if (data?.ok === true) {
+                setState(data)
+                setError(null)
+              } else {
+                setError(data?.message ?? 'state unavailable')
+              }
+              return data
+            } catch (cause) {
+              setError(String(cause?.message ?? cause))
+              return null
             }
-            return data
           }, [])
           React.useEffect(() => {
             void reload()
@@ -728,7 +739,7 @@ window.__ModuleLoader__.load({
 
         const FishReadPanel = () => {
           useLocaleVersion()
-          const { state, reload } = useRemoteState()
+          const { state, error: stateError, reload } = useRemoteState()
           const [busy, setBusy] = React.useState(false)
           const [error, setError] = React.useState(null)
 
@@ -763,7 +774,12 @@ window.__ModuleLoader__.load({
             return h(
               'div',
               { className: 'fr-panel' },
-              h('div', { className: 'fr-panel-inner' }, h('p', { className: 'fr-panel-hint' }, '…')),
+              h(
+                'div',
+                { className: 'fr-panel-inner' },
+                h('p', { className: 'fr-panel-hint' }, stateError ?? bound('panel.loading')),
+                stateError === null ? null : h('button', { type: 'button', className: 'fr-btn', onClick: () => void reload() }, bound('panel.retry')),
+              ),
             )
           }
 
@@ -812,20 +828,22 @@ window.__ModuleLoader__.load({
                     className: 'fr-btn',
                     'data-primary': 'true',
                     disabled: busy,
-                    onClick: () => void run('open'),
+                    onClick: () => void run('open', hasBook ? undefined : { import: true }),
                   },
                   hasBook ? bound('panel.continue') : bound('panel.start'),
                 ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'fr-btn',
-                    disabled: busy,
-                    onClick: () => void run('open', { import: true }),
-                  },
-                  hasBook ? bound('panel.replace') : bound('panel.import'),
-                ),
+                hasBook
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'fr-btn',
+                        disabled: busy,
+                        onClick: () => void run('open', { import: true }),
+                      },
+                      bound('panel.replace'),
+                    )
+                  : null,
                 visible
                   ? h(
                       'button',
@@ -834,6 +852,7 @@ window.__ModuleLoader__.load({
                     )
                   : null,
               ),
+              busy ? h('p', { className: 'fr-panel-hint' }, bound('panel.preparing')) : null,
               error === null ? null : h('span', { className: 'fr-error' }, `${bound('settings.opFailed')}${error}`),
               h('p', { className: 'fr-panel-hint' }, text('panel.toggleHint', { key: toggleKey })),
               h('p', { className: 'fr-panel-hint' }, bound('panel.settingsHint')),

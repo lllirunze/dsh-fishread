@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { PLUGIN_VERSION, RUNTIME_FILES, markerIsFresh, runtimeFingerprint } from '../index.js'
+import { PLUGIN_VERSION, RUNTIME_FILES, markerIsFresh, runtimeFingerprint, stageWindows } from '../index.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const root = path.dirname(here)
@@ -49,6 +49,26 @@ test('the fingerprint covers every staged source', async () => {
     assert.equal(await runtimeFingerprint(fixture), baseline, 'restoring contents changed the fingerprint')
   } finally {
     await rm(fixture, { recursive: true, force: true })
+  }
+})
+
+test('Windows staging copies application files and the reader without the DSH app archive', { skip: process.platform !== 'win32' }, async () => {
+  const fixture = await mkdtemp(path.join(os.tmpdir(), 'fishread-stage-windows-'))
+  const source = path.join(fixture, 'source')
+  const target = path.join(fixture, 'target')
+  try {
+    await mkdir(path.join(source, 'locales'), { recursive: true })
+    await mkdir(path.join(source, 'resources'), { recursive: true })
+    await writeFile(path.join(source, 'DeepSeek Harness.exe'), 'fixture executable')
+    await writeFile(path.join(source, 'locales', 'en.pak'), 'fixture locale')
+    await writeFile(path.join(source, 'resources', 'app.asar'), 'fixture archive')
+    await stageWindows(source, target)
+    assert.equal(await readFile(path.join(target, 'DeepSeek Harness.exe'), 'utf8'), 'fixture executable')
+    assert.equal(await readFile(path.join(target, 'locales', 'en.pak'), 'utf8'), 'fixture locale')
+    assert.equal(JSON.parse(await readFile(path.join(target, 'resources', 'app', 'package.json'), 'utf8')).name, 'dsh-fishread-reader')
+    await assert.rejects(readFile(path.join(target, 'resources', 'app.asar')))
+  } finally {
+    await rm(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
 })
 

@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const sandboxHome = path.join(os.tmpdir(), `fishread-host-e2e-${process.pid}`)
 process.env.HOME = sandboxHome
+if (process.platform === 'win32') process.env.APPDATA = path.join(sandboxHome, 'AppData')
 await mkdir(sandboxHome, { recursive: true })
 
 const results = []
@@ -143,7 +144,7 @@ async function waitFor(label, predicate, timeoutMs = 120000) {
 try {
   const initial = await call('state')
   check('state returns defaults', initial.status === 200 && initial.body.prefs.reading.fontSize === 14)
-  check('state reports mac platform', initial.body.platform === 'mac')
+  check('state reports the host platform', initial.body.platform === (process.platform === 'darwin' ? 'mac' : 'win'))
 
   const pref = await call('save-prefs', { patch: { reading: { fontSize: 18, lineHeight: 1.8 } } })
   check('save-prefs merges a subset', pref.body.prefs.reading.fontSize === 18 && pref.body.prefs.reading.lineHeight === 1.8)
@@ -167,6 +168,7 @@ try {
   console.log('… staging the runtime and opening the window (may take a minute)')
   const opened = await call('open')
   check('open returns ok', opened.status === 200 && opened.body.ok === true, JSON.stringify(opened.body))
+  if (opened.body.ok !== true) throw new Error('reader failed to open; skipping window-only checks')
   check(
     'window child never inherits ELECTRON_RUN_AS_NODE',
     lastSpawnEnv !== null && !('ELECTRON_RUN_AS_NODE' in lastSpawnEnv),
@@ -256,8 +258,8 @@ try {
   }
   // fs.rm can give up on the staged bundle's protected files, so fall back to
   // the system rm: a leftover sandbox would be a full staged runtime.
-  await rm(sandboxHome, { recursive: true, force: true }).catch(() => {})
-  spawnSync('rm', ['-rf', '--', sandboxHome])
+  await rm(sandboxHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
+  if (process.platform !== 'win32') spawnSync('rm', ['-rf', '--', sandboxHome])
 }
 
 const failed = results.filter((entry) => !entry.ok)
